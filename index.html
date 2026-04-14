@@ -1,0 +1,913 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Runner Shooter RPG</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pixi.js/7.2.4/pixi.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background: #1a1a2e;
+            font-family: Arial, sans-serif;
+        }
+        #gameCanvas {
+            display: block;
+        }
+        #ui {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: white;
+            font-size: 24px;
+            font-weight: bold;
+            text-shadow: 3px 3px 6px rgba(0,0,0,0.9);
+            z-index: 10;
+        }
+    </style>
+</head>
+<body>
+    <div id="ui">
+        <div>⚔️ Волна: <span id="wave">1</span></div>
+        <div>💰 Монеты: <span id="score">300</span></div>
+        <div>👥 Команда: <span id="team">1</span></div>
+        <div>💪 Урон: <span id="damage">10</span></div>
+    </div>
+    <script>
+        const app = new PIXI.Application({
+            width: window.innerWidth,
+            height: window.innerHeight,
+            backgroundColor: 0x87ceeb,
+            antialias: true
+        });
+        document.body.appendChild(app.view);
+
+        // Audio context - initialize on first user interaction
+        let audioCtx = null;
+        let audioInitialized = false;
+        
+        function initAudio() {
+            if(!audioInitialized) {
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                audioInitialized = true;
+            }
+        }
+        
+        function playSound(freq, duration, type = 'sine', volume = 0.1) {
+            if(!audioInitialized) return;
+            try {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.frequency.value = freq;
+                osc.type = type;
+                gain.gain.value = volume;
+                osc.start();
+                gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+                osc.stop(audioCtx.currentTime + duration);
+            } catch(e) {}
+        }
+
+        // Initialize audio on first interaction
+        document.addEventListener('click', initAudio, { once: true });
+        document.addEventListener('keydown', initAudio, { once: true });
+        document.addEventListener('touchstart', initAudio, { once: true });
+
+        // Game state
+        const game = {
+            score: 300,
+            wave: 1,
+            teamSize: 1,
+            playerX: app.screen.width / 2,
+            enemies: [],
+            bullets: [],
+            particles: [],
+            teamMembers: [],
+            upgradeBoxes: [],
+            fireRate: 400,
+            lastShot: 0,
+            damage: 10,
+            isPaused: false,
+            enemiesKilled: 0,
+            waveActive: false,
+            enemiesSpawned: 0,
+            upgradeSpeed: 1.0
+        };
+
+        // Containers
+        const bgContainer = new PIXI.Container();
+        const upgradeContainer = new PIXI.Container();
+        const enemyContainer = new PIXI.Container();
+        const bulletContainer = new PIXI.Container();
+        const playerContainer = new PIXI.Container();
+        const particleContainer = new PIXI.Container();
+        
+        app.stage.addChild(bgContainer);
+        app.stage.addChild(upgradeContainer);
+        app.stage.addChild(enemyContainer);
+        app.stage.addChild(bulletContainer);
+        app.stage.addChild(playerContainer);
+        app.stage.addChild(particleContainer);
+
+        // Create bridge
+        const bridge = new PIXI.Graphics();
+        bridge.beginFill(0x6b5d4f);
+        const bridgeWidth = 400;
+        const bridgeX = app.screen.width / 2 - bridgeWidth / 2;
+        bridge.drawRect(bridgeX, 0, bridgeWidth, app.screen.height);
+        bridge.endFill();
+        
+        bridge.lineStyle(4, 0x3d3429);
+        bridge.moveTo(bridgeX, 0);
+        bridge.lineTo(bridgeX, app.screen.height);
+        bridge.moveTo(bridgeX + bridgeWidth, 0);
+        bridge.lineTo(bridgeX + bridgeWidth, app.screen.height);
+        
+        for(let i = 0; i < app.screen.height; i += 50) {
+            bridge.lineStyle(2, 0x8b7355, 0.3);
+            bridge.moveTo(bridgeX, i);
+            bridge.lineTo(bridgeX + bridgeWidth, i);
+        }
+        
+        bgContainer.addChild(bridge);
+
+        function gameOver() {
+            game.isPaused = true;
+            const text = new PIXI.Text('GAME OVER\nМонеты: ' + game.score + '\nВолна: ' + game.wave, {
+                fontSize: 64,
+                fill: 0xff0000,
+                fontWeight: 'bold',
+                align: 'center',
+                stroke: 0xffffff,
+                strokeThickness: 6
+            });
+            text.anchor.set(0.5);
+            text.x = app.screen.width / 2;
+            text.y = app.screen.height / 2;
+            app.stage.addChild(text);
+            
+            playSound(100, 1, 'sawtooth', 0.2);
+        }
+
+        // Update member health display
+        function updateMemberHealth(member) {
+            if(!member || !member.healthText) return;
+            
+            const healthPercent = member.health / member.maxHealth;
+            member.healthText.text = Math.floor(member.health);
+            
+            if(healthPercent > 0.6) {
+                member.healthText.style.fill = 0x00ff00;
+            } else if(healthPercent > 0.3) {
+                member.healthText.style.fill = 0xffff00;
+            } else {
+                member.healthText.style.fill = 0xff0000;
+            }
+        }
+
+        // Create player
+        function createPlayerUnit(isLeader = true) {
+            const unit = new PIXI.Container();
+            
+            const body = new PIXI.Graphics();
+            body.beginFill(isLeader ? 0x0066ff : 0x4169e1);
+            body.drawCircle(0, 0, isLeader ? 25 : 18);
+            body.endFill();
+            
+            body.lineStyle(3, 0xffffff);
+            body.drawCircle(0, 0, isLeader ? 25 : 18);
+            
+            const weapon = new PIXI.Graphics();
+            weapon.lineStyle(4, 0x333333);
+            weapon.moveTo(0, -15);
+            weapon.lineTo(0, -30);
+            body.addChild(weapon);
+            
+            const healthText = new PIXI.Text('100', {
+                fontSize: isLeader ? 16 : 14,
+                fill: 0x00ff00,
+                fontWeight: 'bold',
+                align: 'center'
+            });
+            healthText.anchor.set(0.5);
+            healthText.y = 2;
+            body.addChild(healthText);
+            
+            unit.addChild(body);
+            unit.body = body;
+            unit.healthText = healthText;
+            unit.radius = isLeader ? 25 : 18;
+            unit.health = 100;
+            unit.maxHealth = 100;
+            unit.lastDamageTime = 0;
+            unit.isLeader = isLeader;
+            unit.homingBullets = false;
+            unit.burstFire = false;
+            unit.homingTimeout = null;
+            unit.burstTimeout = null;
+            
+            return unit;
+        }
+
+        const leader = createPlayerUnit(true);
+        leader.x = game.playerX;
+        leader.y = app.screen.height - 120;
+        playerContainer.addChild(leader);
+        game.teamMembers.push(leader);
+
+        function addTeamMember() {
+            const member = createPlayerUnit(false);
+            
+            // *** ИЗМЕНЕНИЕ 3: Симметричное позиционирование ***
+            // Индекс 0 - это лидер. Мы считаем позицию для (teamSize - 2)-го фолловера.
+            const index = game.teamSize - 2;
+            const row = Math.floor(index / 2);
+            const col = index % 2; 
+            // *** КОНЕЦ ИЗМЕНЕНИЯ 3 ***
+
+            member.x = game.playerX + (col === 0 ? -40 : 40);
+            member.y = app.screen.height - 120 - (row + 1) * 45;
+            
+            playerContainer.addChild(member);
+            game.teamMembers.push(member);
+        }
+
+        // Create enemy
+        function createEnemy(type = 'normal') {
+            const enemy = new PIXI.Container();
+            
+            let color, health, speed, score, size, enemyDamage;
+            const waveMultiplier = 1 + (game.wave - 1) * 0.2;
+            
+            switch(type) {
+                case 'fast':
+                    color = 0xff6b6b;
+                    health = 10 * waveMultiplier;
+                    speed = 3.5;
+                    score = 20;
+                    size = 18;
+                    enemyDamage = 8 * waveMultiplier;
+                    break;
+                case 'tank':
+                    color = 0xff4757;
+                    health = 20 * waveMultiplier;
+                    speed = 1.2;
+                    score = 50;
+                    size = 30;
+                    enemyDamage = 20 * waveMultiplier;
+                    break;
+                case 'boss':
+                    color = 0x8b0000;
+                    health = 195 * waveMultiplier;
+                    speed = 0.8;
+                    score = 150;
+                    size = 45;
+                    enemyDamage = 35 * waveMultiplier;
+                    break;
+                default:
+                    color = 0xff8c42;
+                    health = 15 * waveMultiplier;
+                    speed = 2;
+                    score = 10;
+                    size = 22;
+                    enemyDamage = 12 * waveMultiplier;
+            }
+            
+            const body = new PIXI.Graphics();
+            body.beginFill(color);
+            body.drawCircle(0, 0, size);
+            body.endFill();
+            
+            body.lineStyle(3, 0x000000);
+            body.drawCircle(0, 0, size);
+            
+            const skull = new PIXI.Graphics();
+            skull.beginFill(0xffffff);
+            skull.drawCircle(-6, -4, 4);
+            skull.drawCircle(6, -4, 4);
+            skull.drawRect(-6, 4, 12, 8);
+            skull.endFill();
+            body.addChild(skull);
+            
+            const healthBar = new PIXI.Graphics();
+            body.addChild(healthBar);
+            
+            enemy.addChild(body);
+            enemy.body = body;
+            enemy.healthBar = healthBar;
+            enemy.health = health;
+            enemy.maxHealth = health;
+            enemy.speed = speed;
+            enemy.type = type;
+            enemy.scoreValue = score;
+            enemy.size = size;
+            enemy.damage = enemyDamage;
+            
+            enemy.x = app.screen.width / 2 + (Math.random() - 0.5) * 300;
+            enemy.y = -size - 20;
+            
+            return enemy;
+        }
+
+        // Update enemy health bar - circular
+        function updateEnemyHealthBar(enemy) {
+            if(!enemy || !enemy.healthBar) return;
+            
+            const bar = enemy.healthBar;
+            bar.clear();
+            
+            const radius = enemy.size + 5;
+            const healthPercent = enemy.health / enemy.maxHealth;
+            const angle = healthPercent * Math.PI * 2;
+            
+            // Background circle
+            bar.lineStyle(5, 0x333333, 1, 0.5);
+            bar.drawCircle(0, 0, radius);
+            
+            // Health arc
+            const color = healthPercent > 0.5 ? 0x00ff00 : healthPercent > 0.25 ? 0xffff00 : 0xff0000;
+            bar.lineStyle(5, color, 1, 0.5);
+            if(angle > 0.01) {
+                bar.arc(0, 0, radius, -Math.PI / 2, -Math.PI / 2 + angle);
+            }
+        }
+
+        // Create upgrade box
+        function createUpgradeBox(upgrade, lane) {
+            const box = new PIXI.Container();
+            
+            const bg = new PIXI.Graphics();
+            bg.beginFill(0x667eea, 0.95);
+            bg.lineStyle(4, 0xffd700);
+            bg.drawRoundedRect(-70, -60, 140, 120, 10);
+            bg.endFill();
+            
+            const icon = new PIXI.Text(upgrade.icon, {
+                fontSize: 36,
+                fill: 0xffffff
+            });
+            icon.anchor.set(0.5);
+            icon.y = -25;
+            
+            const text = new PIXI.Text(upgrade.desc, {
+                fontSize: 12,
+                fill: 0xffffff,
+                align: 'center',
+                wordWrap: true,
+                wordWrapWidth: 120
+            });
+            text.anchor.set(0.5);
+            text.y = 10;
+            
+            const costText = new PIXI.Text('💰 ' + upgrade.cost, {
+                fontSize: 16,
+                fill: 0xffff00,
+                fontWeight: 'bold',
+                align: 'center'
+            });
+            costText.anchor.set(0.5);
+            costText.y = 40;
+            
+            bg.addChild(icon);
+            bg.addChild(text);
+            bg.addChild(costText);
+            box.addChild(bg);
+            box.bg = bg;
+            
+            box.upgrade = upgrade;
+            box.x = app.screen.width / 2 + (lane === 0 ? -100 : 100);
+            box.y = -140;
+            box.speed = 1.5;
+            
+            return box;
+        }
+        
+        // *** ИЗМЕНЕНИЕ 2: Массив множителей стоимости ***
+        const upgradeCostScaling = [1.10, 1.12, 1.15, 1.20, 1.30, 1.45, 1.60, 1.80, 2.00];
+
+        // Upgrades
+        const upgrades = [
+            { 
+                icon: '🔫',
+                name: 'Урон +10',
+                desc: 'Урон +10',
+                cost: 50,
+                minWave: 1,
+                purchaseCount: 0,
+                effect: () => {
+                    game.damage += 10;
+                    document.getElementById('damage').textContent = game.damage;
+                }
+            },
+            { 
+                icon: '⚡',
+                name: 'Скорость',
+                desc: 'Быстрее стрельба',
+                cost: 100,
+                minWave: 1,
+                purchaseCount: 0,
+                effect: () => {
+                    game.fireRate = Math.max(100, game.fireRate - 60);
+                }
+            },
+            { 
+                icon: '👥',
+                name: '+1 Боец',
+                desc: '+1 боец в команду',
+                cost: 300,
+                minWave: 1,
+                purchaseCount: 0,
+                effect: () => {
+                    game.teamSize++;
+                    addTeamMember();
+                    document.getElementById('team').textContent = game.teamSize;
+                }
+            },
+            { 
+                icon: '❤️',
+                name: 'Здоровье',
+                desc: 'Лечение команды',
+                cost: 150,
+                minWave: 6,
+                purchaseCount: 0,
+                effect: () => {
+                    game.teamMembers.forEach(member => {
+                        if(member && member.health > 0) {
+                            member.maxHealth += 20;
+                            member.health = member.maxHealth;
+                            updateMemberHealth(member);
+                        }
+                    });
+                }
+            },
+            { 
+                icon: '🛡️',
+                name: 'Броня',
+                desc: 'Полное лечение',
+                cost: 80,
+                minWave: 1,
+                purchaseCount: 0,
+                effect: () => {
+                    game.teamMembers.forEach(member => {
+                        if(member && member.health > 0) {
+                            member.health = member.maxHealth;
+                            updateMemberHealth(member);
+                        }
+                    });
+                }
+            },
+            { 
+                icon: '🎯',
+                name: 'Наведение',
+                desc: 'Самонаведение на 60 сек',
+                cost: 400,
+                minWave: 12,
+                purchaseCount: 0,
+                effect: () => {
+                    for(let member of game.teamMembers) {
+                        if(member && !member.homingBullets) {
+                            member.homingBullets = true;
+                            if(member.homingTimeout) clearTimeout(member.homingTimeout);
+                            member.homingTimeout = setTimeout(() => {
+                                member.homingBullets = false;
+                            }, 60000);
+                            break;
+                        }
+                    }
+                }
+            },
+            { 
+                icon: '💥',
+                name: 'Очередь',
+                desc: 'Тройная стрельба 60 сек',
+                cost: 500,
+                minWave: 12,
+                purchaseCount: 0,
+                effect: () => {
+                    for(let member of game.teamMembers) {
+                        if(member && !member.burstFire) {
+                            member.burstFire = true;
+                            if(member.burstTimeout) clearTimeout(member.burstTimeout);
+                            member.burstTimeout = setTimeout(() => {
+                                member.burstFire = false;
+                            }, 60000);
+                            break;
+                        }
+                    }
+                }
+            },
+            { 
+                icon: '⏩',
+                name: 'Ускорение',
+                desc: 'Апгрейды чаще на 10%',
+                cost: 200,
+                minWave: 1,
+                purchaseCount: 0,
+                effect: () => {
+                    game.upgradeSpeed *= 0.9;
+                }
+            }
+        ];
+
+        // Spawn upgrade boxes
+        function spawnUpgradeBoxes() {
+            const available = upgrades.filter(u => game.wave >= u.minWave);
+            const shuffled = [...available].sort(() => Math.random() - 0.5);
+            const selected = shuffled.slice(0, 2);
+            
+            selected.forEach((upgrade, index) => {
+                const box = createUpgradeBox(upgrade, index);
+                upgradeContainer.addChild(box);
+                game.upgradeBoxes.push(box);
+            });
+        }
+
+        // Spawn wave
+        function spawnWave() {
+            if(game.waveActive) return;
+            
+            game.waveActive = true;
+            game.enemiesSpawned = 0;
+            
+            let waveSize;
+            if(game.wave === 1) waveSize = 3;
+            else if(game.wave === 2) waveSize = 4;
+            else if(game.wave === 3) waveSize = 5;
+            else waveSize = 5 + Math.floor((game.wave - 3) * 1.2);
+            
+            const spawnInterval = setInterval(() => {
+                if(game.enemiesSpawned >= waveSize) {
+                    clearInterval(spawnInterval);
+                    return;
+                }
+                
+                let type = 'normal';
+                const rand = Math.random();
+                
+                if(game.wave >= 3 && rand < 0.2) type = 'fast';
+                else if(game.wave >= 5 && rand < 0.12) type = 'tank';
+                else if(game.wave % 5 === 0 && game.enemiesSpawned === waveSize - 1) type = 'boss';
+                
+                const enemy = createEnemy(type);
+                enemyContainer.addChild(enemy);
+                game.enemies.push(enemy);
+                updateEnemyHealthBar(enemy);
+                
+                game.enemiesSpawned++;
+            }, 800);
+            
+            const upgradeInterval = Math.ceil(3 * game.upgradeSpeed);
+            if(game.wave % upgradeInterval === 0) {
+                setTimeout(() => spawnUpgradeBoxes(), 2000);
+            }
+        }
+
+        // Create bullet
+        function shoot() {
+            const now = Date.now();
+            if(now - game.lastShot < game.fireRate || game.isPaused) return;
+            
+            game.lastShot = now;
+            playSound(1000, 0.08, 'square', 0.08);
+            
+            game.teamMembers.forEach((member) => {
+                if(!member || member.health <= 0) return;
+                
+                if(member.burstFire) {
+                    for(let angle = -10; angle <= 10; angle += 10) {
+                        const bullet = createBullet(member.x, member.y - 30, angle, member.homingBullets);
+                        bulletContainer.addChild(bullet);
+                        game.bullets.push(bullet);
+                    }
+                } else {
+                    const bullet = createBullet(member.x, member.y - 30, 0, member.homingBullets);
+                    bulletContainer.addChild(bullet);
+                    game.bullets.push(bullet);
+                }
+                
+                createParticles(member.x, member.y - 30, 0xffff00, 3);
+            });
+        }
+        
+        function createBullet(x, y, angleOffset, homing) {
+            const bullet = new PIXI.Graphics();
+            bullet.beginFill(0xffff00);
+            bullet.drawCircle(0, 0, 6);
+            bullet.endFill();
+            
+            bullet.lineStyle(2, 0xffa500);
+            bullet.drawCircle(0, 0, 6);
+            
+            bullet.x = x;
+            bullet.y = y;
+            bullet.damage = game.damage;
+            bullet.angle = angleOffset * Math.PI / 180;
+            bullet.homing = homing;
+            
+            return bullet;
+        }
+
+        // Create particles
+        function createParticles(x, y, color, count = 10) {
+            for(let i = 0; i < count; i++) {
+                const particle = new PIXI.Graphics();
+                const size = Math.random() * 4 + 2;
+                particle.beginFill(color);
+                particle.drawCircle(0, 0, size);
+                particle.endFill();
+                
+                particle.x = x;
+                particle.y = y;
+                particle.vx = (Math.random() - 0.5) * 10;
+                particle.vy = (Math.random() - 0.5) * 10;
+                particle.life = 1;
+                
+                particleContainer.addChild(particle);
+                game.particles.push(particle);
+            }
+        }
+
+        // Input
+        let mouseX = app.screen.width / 2;
+        let keys = {};
+
+        window.addEventListener('keydown', (e) => { keys[e.key] = true; });
+        window.addEventListener('keyup', (e) => { keys[e.key] = false; });
+        app.view.addEventListener('mousemove', (e) => { mouseX = e.clientX; });
+        
+        let touchX = null;
+        app.view.addEventListener('touchstart', (e) => { touchX = e.touches[0].clientX; });
+        app.view.addEventListener('touchmove', (e) => { 
+            touchX = e.touches[0].clientX;
+            e.preventDefault();
+        });
+        app.view.addEventListener('touchend', () => { touchX = null; });
+
+        // Game loop
+        app.ticker.add((delta) => {
+            if(game.isPaused) return;
+            
+            const targetX = touchX !== null ? touchX : 
+                           (keys['ArrowLeft'] || keys['a']) ? game.playerX - 7 :
+                           (keys['ArrowRight'] || keys['d']) ? game.playerX + 7 : mouseX;
+            
+            game.playerX += (targetX - game.playerX) * 0.15;
+            game.playerX = Math.max(app.screen.width / 2 - 160, Math.min(app.screen.width / 2 + 160, game.playerX));
+            
+            for(let i = game.teamMembers.length - 1; i >= 0; i--) {
+                const member = game.teamMembers[i];
+                if(!member) continue;
+                
+                if(member.health <= 0) {
+                    if(member.isLeader) {
+                        gameOver();
+                        return;
+                    }
+                    playerContainer.removeChild(member);
+                    game.teamMembers.splice(i, 1);
+                    game.teamSize = game.teamMembers.length;
+                    document.getElementById('team').textContent = game.teamSize;
+                    continue;
+                }
+                
+                if(i === 0) {
+                    member.x += (game.playerX - member.x) * 0.2;
+                } else {
+                    const row = Math.floor((i - 1) / 2);
+                    const col = (i - 1) % 2;
+                    const targetX = game.playerX + (col === 0 ? -40 : 40);
+                    member.x += (targetX - member.x) * 0.15;
+                }
+            }
+            
+            shoot();
+            
+            for(let i = game.bullets.length - 1; i >= 0; i--) {
+                const bullet = game.bullets[i];
+                if(!bullet) continue;
+                
+                if(bullet.homing && game.enemies.length > 0) {
+                    let closest = null;
+                    let minDist = Infinity;
+                    
+                    for(let j = 0; j < game.enemies.length; j++) {
+                        const enemy = game.enemies[j];
+                        if(!enemy || enemy.y < 0 || enemy.y > app.screen.height) continue;
+                        
+                        const dx = enemy.x - bullet.x;
+                        const dy = enemy.y - bullet.y;
+                        const dist = Math.sqrt(dx * dx + dy * dy);
+                        
+                        if(dist < minDist) {
+                            minDist = dist;
+                            closest = enemy;
+                        }
+                    }
+                    
+                    if(closest) {
+                        const dx = closest.x - bullet.x;
+                        const dy = closest.y - bullet.y;
+                        const targetAngle = Math.atan2(dx, -dy);
+                        
+                        let angleDiff = targetAngle - bullet.angle;
+                        while(angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+                        while(angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+                        
+                        bullet.angle += angleDiff * 0.15;
+                    }
+                }
+                
+                bullet.x += Math.sin(bullet.angle) * 8;
+                bullet.y -= Math.cos(bullet.angle) * 12;
+                
+                if(bullet.y < -20 || bullet.x < 0 || bullet.x > app.screen.width) {
+                    bulletContainer.removeChild(bullet);
+                    game.bullets.splice(i, 1);
+                    continue;
+                }
+                
+                if(bullet.y < app.screen.height && bullet.y > 0) {
+                    for(let j = game.enemies.length - 1; j >= 0; j--) {
+                        const enemy = game.enemies[j];
+                        
+                        if(!enemy || enemy.y < 0 || enemy.y > app.screen.height) continue;
+                        
+                        const dx = bullet.x - enemy.x;
+                        const dy = bullet.y - enemy.y;
+                        const dist = Math.sqrt(dx * dx + dy * dy);
+                        
+                        if(dist < enemy.size + 6) {
+                            enemy.health -= bullet.damage;
+                            
+                            bulletContainer.removeChild(bullet);
+                            game.bullets.splice(i, 1);
+                            
+                            createParticles(enemy.x, enemy.y, 0xff4757, 6);
+                            playSound(300, 0.08, 'sawtooth', 0.06);
+                            
+                            if(enemy.health <= 0) {
+                                enemyContainer.removeChild(enemy);
+                                game.enemies.splice(j, 1);
+                                game.score += enemy.scoreValue;
+                                game.enemiesKilled++;
+                                
+                                createParticles(enemy.x, enemy.y, 0xff8c42, 25);
+                                playSound(150, 0.4, 'triangle', 0.12);
+                            } else {
+                                updateEnemyHealthBar(enemy);
+                            }
+                            
+                            break;
+                        }
+                    }
+                }
+            }
+            
+            const now = Date.now();
+            for(let i = game.enemies.length - 1; i >= 0; i--) {
+                const enemy = game.enemies[i];
+                if(!enemy) continue;
+                
+                enemy.y += enemy.speed;
+                
+                for(let m = 0; m < game.teamMembers.length; m++) {
+                    const member = game.teamMembers[m];
+                    if(!member || member.health <= 0) continue;
+                    
+                    const dx = member.x - enemy.x;
+                    const dy = member.y - enemy.y;
+                    const dist = Math.sqrt(dx * dx + dy * dy);
+                    
+                    if(dist < enemy.size + member.radius && now - member.lastDamageTime > 300) {
+                        member.health -= enemy.damage;
+                        member.lastDamageTime = now;
+                        updateMemberHealth(member);
+                        
+                        createParticles(member.x, member.y, 0xff0000, 15);
+                        playSound(200, 0.2, 'sawtooth', 0.15);
+                        
+                        if(member.health <= 0) {
+                            member.health = 0;
+                            updateMemberHealth(member);
+                        }
+                    }
+                }
+                
+                if(enemy && enemy.y > app.screen.height + 50) {
+                    game.score = Math.max(0, game.score - enemy.scoreValue);
+                    enemyContainer.removeChild(enemy);
+                    game.enemies.splice(i, 1);
+                }
+            }
+            
+            for(let i = game.upgradeBoxes.length - 1; i >= 0; i--) {
+                const box = game.upgradeBoxes[i];
+                if(!box) continue;
+                
+                box.y += box.speed;
+                
+                const dx = leader.x - box.x;
+                const dy = leader.y - box.y;
+                const dist = Math.sqrt(dx * dx + dy * dy);
+                
+                if(dist < 80 && box.y > 0) {
+                    if(game.score >= box.upgrade.cost) {
+                        game.score -= box.upgrade.cost;
+                        
+                        // *** ИЗМЕНЕНИЕ 2: Новая логика стоимости ***
+                        const currentCount = box.upgrade.purchaseCount || 0;
+                        const multiplier = upgradeCostScaling[Math.min(currentCount, upgradeCostScaling.length - 1)];
+                        box.upgrade.cost = Math.floor(box.upgrade.cost * multiplier);
+                        box.upgrade.purchaseCount = currentCount + 1;
+                        // *** КОНЕЦ ИЗМЕНЕНИЯ 2 ***
+                        
+                        // Animate upgrade selection
+                        const originalScale = { x: box.scale.x, y: box.scale.y };
+                        let scaleUp = true;
+                        let animTime = 0;
+                        const animDuration = 0.3;
+                        
+                        const scaleAnim = () => {
+                            animTime += 0.016;
+                            if(scaleUp) {
+                                box.scale.x = 1 + animTime / animDuration;
+                                box.scale.y = 1 + animTime / animDuration;
+                                if(animTime >= animDuration) {
+                                    scaleUp = false;
+                                    animTime = 0;
+                                }
+                            } else {
+                                box.scale.x = 2 - animTime / animDuration;
+                                box.scale.y = 2 - animTime / animDuration;
+                                if(animTime >= animDuration) {
+                                    box.upgrade.effect();
+                                    upgradeContainer.removeChild(box); // Удаляем только эту коробку
+                                    
+                                    createParticles(box.x, box.y, 0xffd700, 20);
+                                    playSound(1500, 0.3, 'sine', 0.15);
+                                    
+                                    // *** ИЗМЕНЕНИЕ 1 (Часть A): Убираем старую очистку ***
+                                    return;
+                                }
+                            }
+                            requestAnimationFrame(scaleAnim);
+                        };
+                        scaleAnim();
+                        
+                        // *** ИЗМЕНЕНИЕ 1 (Часть B): Фикс бага с двумя апгрейдами ***
+                        // Немедленно удаляем остальные коробки
+                        for(let j = game.upgradeBoxes.length - 1; j >= 0; j--) {
+                            if (i !== j) { // Не удаляем ту, что анимируем
+                                upgradeContainer.removeChild(game.upgradeBoxes[j]);
+                            }
+                        }
+                        game.upgradeBoxes = []; // Очищаем массив
+                        break; // Выходим из цикла апгрейдов
+                        // *** КОНЕЦ ИЗМЕНЕНИЯ 1 ***
+
+                    } else {
+                        createParticles(box.x, box.y, 0xff0000, 10);
+                        playSound(100, 0.2, 'sawtooth', 0.1);
+                    }
+                    continue;
+                }
+                
+                if(box.y > app.screen.height + 100) {
+                    upgradeContainer.removeChild(box);
+                    game.upgradeBoxes.splice(i, 1);
+                }
+            }
+            
+            for(let i = game.particles.length - 1; i >= 0; i--) {
+                const p = game.particles[i];
+                if(!p) continue;
+                
+                p.x += p.vx;
+                p.y += p.vy;
+                p.vy += 0.3;
+                p.life -= 0.025;
+                p.alpha = p.life;
+                
+                if(p.life <= 0) {
+                    particleContainer.removeChild(p);
+                    game.particles.splice(i, 1);
+                }
+            }
+            
+            if(game.enemies.length === 0 && game.waveActive && game.upgradeBoxes.length === 0) {
+                game.waveActive = false;
+                game.wave++;
+                document.getElementById('wave').textContent = game.wave;
+                setTimeout(() => spawnWave(), 2000);
+            }
+            
+            document.getElementById('score').textContent = game.score;
+        });
+
+        spawnWave();
+    </script>
+</body>
+</html>
